@@ -1,0 +1,103 @@
+# EasyTier Web Embed Dockerfile
+# =================================
+# Builds a minimal image that runs easytier-web-embed, the all-in-one
+# web management panel with embedded frontend and config server.
+#
+# Usage:
+#   docker build -t easytier-web-embed .
+#   docker run -d --name easytier-web \
+#     -p 11211:11211 -p 22020:22020/udp \
+#     -v easytier-data:/app \
+#     easytier-web-embed
+#
+# With custom options:
+#   docker run -d --name easytier-web \
+#     -p 8080:11211 -p 22020:22020/udp \
+#     -v easytier-data:/app \
+#     -e TZ=Asia/Shanghai \
+#     easytier-web-embed \
+#     -a 11211 -c 22020 -p udp
+
+ARG VERSION=2.6.4
+
+# =============================================================================
+# Stage 1: Download pre-built binary from GitHub Releases
+# =============================================================================
+FROM alpine:latest AS downloader
+ARG VERSION
+ARG TARGETARCH
+ARG TARGETVARIANT
+
+RUN apk add --no-cache wget unzip && \
+    # Map Docker's TARGETARCH/TARGETVARIANT to EasyTier's arch naming
+    case "${TARGETARCH}" in \
+      amd64) \
+        ARCH="x86_64" ;; \
+      arm64) \
+        ARCH="aarch64" ;; \
+      arm) \
+        case "${TARGETVARIANT}" in \
+          v6) ARCH="armhf"   ;; \
+          *)  ARCH="armv7hf" ;; \
+        esac ;; \
+      *) \
+        echo "Unsupported architecture: ${TARGETARCH}${TARGETVARIANT:+/${TARGETVARIANT}}" >&2; \
+        exit 1 ;; \
+    esac && \
+    RELEASE_URL="https://github.com/EasyTier/EasyTier/releases/download/v${VERSION}/easytier-linux-${ARCH}-v${VERSION}.zip" && \
+    echo "Downloading: ${RELEASE_URL}" && \
+    wget -q "${RELEASE_URL}" -O /tmp/easytier.zip && \
+    unzip -q /tmp/easytier.zip -d /tmp/easytier/ && \
+    # Find easytier-web-embed regardless of ZIP directory structure
+    BIN=$(find /tmp/easytier -name "easytier-web-embed" -type f | head -1) && \
+    if [ -z "$BIN" ]; then \
+      echo "ERROR: easytier-web-embed not found in release archive" >&2; \
+      echo "Contents:" >&2; \
+      find /tmp/easytier -type f >&2; \
+      exit 1; \
+    fi && \
+    cp "$BIN" /usr/local/bin/ && \
+    chmod +x /usr/local/bin/easytier-web-embed && \
+    rm -rf /tmp/easytier /tmp/easytier.zip
+
+# =============================================================================
+# Stage 2: Minimal runtime image
+# =============================================================================
+FROM alpine:latest
+
+RUN apk add --no-cache \
+    tzdata \
+    ca-certificates \
+    wget \
+    && rm -rf /var/cache/apk/*
+
+ENV TZ=Asia/Shanghai
+
+# Run as non-root user for security
+RUN addgroup -g 1000 easytier && \
+    adduser -D -u 1000 -G easytier -h /app easytier
+
+WORKDIR /app
+
+COPY --from=downloader /usr/local/bin/easytier-web-embed /usr/local/bin/easytier-web-embed
+
+# Ensure the binary is owned by root and only writable by root
+RUN chown root:root /usr/local/bin/easytier-web-embed && \
+    chmod 755 /usr/local/bin/easytier-web-embed
+
+# Create data directory with correct ownership
+RUN mkdir -p /app && chown easytier:easytier /app
+
+# Web API + management panel (HTTP)
+EXPOSE 11211/tcp
+# Config server (easytier-core clients connect here)
+EXPOSE 22020/tcp
+EXPOSE 22020/udp
+
+VOLUME ["/app"]
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD wget -q --spider http://127.0.0.1:11211/ || exit 1
+
+USER easytier
+ENTRYPOINT ["easytier-web-embed"]
